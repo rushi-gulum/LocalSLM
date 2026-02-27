@@ -1,0 +1,58 @@
+# Build outputs
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+build/
+app/build/
+
+# Gradle
+.gradle/
+gradle-app.setting
+!gradle-wrapper.jar
+!gradle-wrapper.properties
+
+# Android Studio / IntelliJ IDEA
+*.iml
+.idea/
+.idea/workspace.xml
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+
+# Local config
+local.properties
+
+# NDK
+.externalNativeBuild/
+.cxx/
+*.so
+
+# Kotlin
+.kotlin/
+
+# OS files
+.DS_Store
+Thumbs.db
+nul
+
+# IDE / Editor
+.vscode/
+.claude/
+*.swp
+*.swo
+
+# Misc
+captures/
+.navigation/
+output.json
+*.hprof
+*.jks
+*.keystore
+*.log
+bin/
+gen/
+out/
