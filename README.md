@@ -6,7 +6,6 @@
 
 <p align="center">
   <img src="screenshots/screen_chat.png" width="200" />
-  <img src="screenshots/screen_model.png" width="200" />
   <img src="screenshots/screen_settings.png" width="200" />
   <img src="screenshots/screen_rome.png" width="200" />
 </p>
