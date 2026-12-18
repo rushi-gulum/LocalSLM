@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ConversationDao {
+    @Query("SELECT * FROM conversations WHERE id = :id")
+    suspend fun getConversation(id: String): Conversation?
     @Query("SELECT * FROM conversations ORDER BY lastMessageAt DESC")
     suspend fun getAllConversations(): List<Conversation>
 

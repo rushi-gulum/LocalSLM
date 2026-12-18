@@ -111,6 +111,9 @@ class FileManagerTest {
             raf.write(0x47)
             raf.write(0x55)
             raf.write(0x46)
+            raf.write(byteArrayOf(3, 0, 0, 0))
+            raf.write(byteArrayOf(1, 0, 0, 0, 0, 0, 0, 0))
+            raf.write(byteArrayOf(1, 0, 0, 0, 0, 0, 0, 0))
             // Pad to minimum size
             raf.write(ByteArray(1024))
         }

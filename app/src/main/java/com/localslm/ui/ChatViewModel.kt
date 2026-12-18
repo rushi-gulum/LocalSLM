@@ -1,14 +1,23 @@
 package com.localslm.ui
 
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.localslm.GenerationStats
 import com.localslm.LLMEngine
 import com.localslm.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 data class ChatUiState(
@@ -17,42 +26,10 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     val currentResponse: String = "",
     val loadedModelName: String = "",
+    val responseSource: String = "",
     val error: String? = null,
     val conversationId: String = UUID.randomUUID().toString()
 )
-
-// Pre-compiled regexes to avoid recompilation on every call
-private val CONTROL_CHARS_REGEX = Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]")
-private val BPE_RANGE_REGEX = Regex("[\\u0100-\\u0143]")
-private val MULTI_SPACE_REGEX = Regex(" {2,}")
-
-/**
- * Lightweight per-token sanitizer: fast char replacements only.
- * Does NOT trim or collapse spaces — preserves word boundaries between tokens.
- */
-private fun sanitizeToken(text: String): String {
-    if (text.isEmpty()) return text
-    return text
-        .replace('\u0120', ' ')
-        .replace('\u010A', '\n')
-        .replace('\u2581', ' ')
-}
-
-/**
- * Full sanitizer for the completed response.
- * Applies regex cleanup, space collapsing, and trim.
- */
-private fun sanitizeFullResponse(text: String): String {
-    if (text.isBlank()) return text
-    return text
-        .replace(CONTROL_CHARS_REGEX, "")
-        .replace('\u0120', ' ')
-        .replace('\u010A', '\n')
-        .replace(BPE_RANGE_REGEX, "")
-        .replace('\u2581', ' ')
-        .replace(MULTI_SPACE_REGEX, " ")
-        .trim()
-}
 
 class ChatViewModel(
     private val chatRepository: ChatRepository,
@@ -61,270 +38,186 @@ class ChatViewModel(
     private val modelManager: ModelManager,
     private val fileManager: FileManager
 ) : ViewModel() {
-
     private val _uiState = MutableStateFlow(ChatUiState())
-    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
-
+    val uiState = _uiState.asStateFlow()
     @OptIn(ExperimentalCoroutinesApi::class)
-    val messages: StateFlow<List<ChatMessage>> =
-        _uiState.flatMapLatest { state ->
-            chatRepository.getMessagesFlow(state.conversationId)
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val conversations: StateFlow<List<Conversation>> =
-        chatRepository.getConversationsFlow()
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val settings: StateFlow<AppSettings> = settingsDataStore.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
-
+    val messages = _uiState.map { it.conversationId }.distinctUntilChanged().flatMapLatest {
+        chatRepository.getMessagesFlow(it)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val conversations = chatRepository.getConversationsFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private var currentSettings: AppSettings? = null
+    val settings = settingsDataStore.settings.map(SettingsPolicy::normalize).onEach { currentSettings = it }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SettingsPolicy.normalize(AppSettings()))
     private var generationJob: Job? = null
-    private var currentModelPath: String? = null
+    private var loadedConfiguration: Pair<String, Int>? = null
+    private var modelIdentity = ""
+    private val responseCache = ResponseCache()
+    private val configurationMutex = Mutex()
 
-    init {
-        // Auto-load selected model on settings change
-        viewModelScope.launch {
-            settingsDataStore.settings.collect { s ->
-                if (s.selectedModelId.isNotBlank() && !llmEngine.isModelLoaded()) {
-                    tryLoadModel(s.selectedModelId, s.contextLength)
-                }
-            }
-        }
+    @OptIn(FlowPreview::class)
+    private val modelObserver = viewModelScope.launch {
+        settings.map { it.selectedModelId to it.contextLength }.distinctUntilChanged()
+            .debounce(300).conflate().collect { configuration -> configureModel(configuration) }
     }
 
-    private suspend fun tryLoadModel(modelId: String, contextLength: Int) {
-        val models = modelManager.getDownloadedModels()
-        val model = models.find { it.id == modelId } ?: return
-
+    private suspend fun configureModel(configuration: Pair<String, Int>) {
+      configurationMutex.withLock {
+        if (configuration == loadedConfiguration && llmEngine.isModelLoaded()) return
         _uiState.update { it.copy(isLoadingModel = true, error = null) }
-
-        // Memory check
-        if (!llmEngine.checkMemoryAvailable(model.sizeBytes)) {
-            _uiState.update {
-                it.copy(isLoadingModel = false, error = "Insufficient memory for this model")
+        llmEngine.requestStop()
+        generationJob?.cancelAndJoin()
+        responseCache.clear()
+        try {
+            llmEngine.unloadModel().getOrThrow()
+            loadedConfiguration = null
+            modelIdentity = ""
+            _uiState.update { it.copy(isModelLoaded = false, loadedModelName = "", responseSource = "") }
+            if (configuration.first.isBlank()) return
+            val model = withContext(Dispatchers.IO) { modelManager.getDownloadedModels().find { it.id == configuration.first } }
+                ?: error("Selected model is missing. Select or import a model again.")
+            withContext(Dispatchers.IO) {
+                val jobContext = currentCoroutineContext()
+                val validation = fileManager.validateTrustedModel(model.path) { jobContext.ensureActive() }
+                check(validation is FileValidationResult.Valid) { (validation as FileValidationResult.Invalid).reason }
+                val catalogModel = PredefinedModels.RECOMMENDED_MODELS.find { PredefinedModels.getFilenameForModel(it) == model.name }
+                val profile = DeviceProfile(0, llmEngine.getMemoryUsage().availableMB * 1024 * 1024,
+                    Long.MAX_VALUE, modelManager.is64BitProcess(), emptyList())
+                val fit = DeviceCompatibility.assess(profile, model.sizeBytes, configuration.second, catalogModel?.kvBytesPerToken ?: 0)
+                check(fit.canRun) { DeviceCompatibility.loadProblem(fit, profile.availableRamBytes) ?: "Insufficient RAM" }
             }
-            return
-        }
-
-        // Validate file
-        val validation = fileManager.validateModelFile(model.path)
-        if (validation is FileValidationResult.Invalid) {
-            _uiState.update {
-                it.copy(isLoadingModel = false, error = "Model file corrupted: ${validation.reason}")
-            }
-            return
-        }
-
-        // If another model is loaded, unload first
-        if (llmEngine.isModelLoaded()) {
-            llmEngine.unloadModel()
-        }
-
-        val result = llmEngine.loadModel(model.path, contextLength)
-        result.onSuccess {
-            currentModelPath = model.path
-            _uiState.update {
-                it.copy(
-                    isModelLoaded = true,
-                    isLoadingModel = false,
-                    loadedModelName = model.name,
-                    error = null
-                )
-            }
-        }.onFailure { e ->
-            _uiState.update {
-                it.copy(isLoadingModel = false, error = "Failed to load model: ${e.message}")
-            }
-        }
+            llmEngine.loadModel(model.path, configuration.second).getOrThrow()
+            loadedConfiguration = configuration
+            modelIdentity = "${model.path}:${model.sizeBytes}:${model.downloadDate}"
+            _uiState.update { it.copy(isModelLoaded = true, loadedModelName = model.name) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { _uiState.update { it.copy(error = e.message ?: "Cannot load model") } }
+        finally { _uiState.update { it.copy(isLoadingModel = false) } }
+      }
     }
 
     fun loadSelectedModel() {
         viewModelScope.launch {
-            val s = settings.value
-            if (s.selectedModelId.isNotBlank()) {
-                tryLoadModel(s.selectedModelId, s.contextLength)
-            }
+            val selected = settingsDataStore.settings.first()
+            configureModel(selected.selectedModelId to selected.contextLength)
         }
     }
 
-    fun sendMessage(text: String) {
-        if (text.isBlank() || _uiState.value.isGenerating) return
-
-        val convId = _uiState.value.conversationId
-        val s = settings.value
-
-        viewModelScope.launch {
-            // Create conversation only if it doesn't already exist (first message)
-            val existing = chatRepository.getMessages(convId)
-            if (existing.isEmpty()) {
-                val title = text.take(50).let { if (text.length > 50) "$it..." else it }
-                chatRepository.createConversation(
-                    Conversation(
-                        id = convId,
-                        title = title,
-                        modelName = _uiState.value.loadedModelName,
-                        createdAt = System.currentTimeMillis(),
-                        lastMessageAt = System.currentTimeMillis(),
-                        messageCount = 0
-                    )
-                )
-            }
-
-            // Save user message
-            val userMsg = ChatMessage(
-                conversationId = convId,
-                role = "USER",
-                content = text,
-                timestamp = System.currentTimeMillis(),
-                tokenCount = PromptTemplate.estimateTokenCount(text)
-            )
-            chatRepository.insertMessage(userMsg)
-
-            // Build prompt
-            val allMessages = chatRepository.getMessages(convId)
-            val contextMessages = if (s.memoryEnabled) {
-                PromptTemplate.trimToContextWindow(allMessages, s.contextLength, s.systemInstruction)
-            } else {
-                listOf(allMessages.last())
-            }
-
-            val modelFamily = PromptTemplate.detectFamily(_uiState.value.loadedModelName)
-            val prompt = PromptTemplate.formatPrompt(contextMessages, s.systemInstruction, modelFamily)
-
-            Log.d("ChatVM", "Prompt: family=$modelFamily, sysInst=${s.systemInstruction.take(50).ifBlank { "(none)" }}, msgs=${contextMessages.size}, promptLen=${prompt.length}")
-
-            // Generate
-            _uiState.update { it.copy(isGenerating = true, currentResponse = "", error = null) }
-
-            generationJob = launch {
-                val responseBuilder = StringBuilder(1024)
-                var lastUiUpdateTime = 0L
-                val uiUpdateIntervalMs = 50L // Throttle UI updates to every 50ms
-                try {
-                    llmEngine.generateStream(
-                        prompt = prompt,
-                        maxTokens = s.maxTokens,
-                        temperature = s.temperature,
-                        topP = s.topP,
-                        repeatPenalty = s.repeatPenalty
-                    ).collect { token ->
-                        if (!token.isComplete) {
-                            // Sanitize only the new token (O(1)) instead of entire response (O(n))
-                            responseBuilder.append(sanitizeToken(token.text))
-                            // Throttle UI updates to avoid excessive recomposition
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdateTime >= uiUpdateIntervalMs) {
-                                lastUiUpdateTime = now
-                                _uiState.update {
-                                    it.copy(currentResponse = responseBuilder.toString())
-                                }
+    fun sendMessage(text: String): Boolean {
+        if (text.isBlank() || _uiState.value.isGenerating || _uiState.value.isLoadingModel) return false
+        if (text.toByteArray(Charsets.UTF_8).size > InferencePolicy.MAX_INPUT_BYTES) {
+            _uiState.update { it.copy(error = "Message exceeds the 128 KiB input limit") }; return false
+        }
+        val preferences = currentSettings
+        if (preferences == null) {
+            _uiState.update { it.copy(error = "App settings are loading. Try again in a moment.") }; return false
+        }
+        if (!_uiState.value.isModelLoaded && !(preferences.rulesEnabled && OfflineRules.recognizes(text))) {
+            _uiState.update { it.copy(error = "Select a model to chat, or enable Offline commands in Settings and try /help.") }
+            return false
+        }
+        val conversationId = _uiState.value.conversationId
+        _uiState.update { it.copy(isGenerating = true, currentResponse = "", responseSource = "", error = null) }
+        generationJob = viewModelScope.launch {
+            try {
+                val options = SettingsPolicy.normalize(settingsDataStore.settings.first())
+                val ruleAnswer = if (options.rulesEnabled) OfflineRules.answer(text) else null
+                if (ruleAnswer == null) {
+                    check(llmEngine.isModelLoaded() && loadedConfiguration == (options.selectedModelId to options.contextLength)) {
+                        "Select a verified model first, or enable Offline commands in Settings."
+                    }
+                }
+                val oldConversation = chatRepository.getConversation(conversationId)
+                val now = System.currentTimeMillis()
+                val conversation = oldConversation ?: Conversation(conversationId, text.take(50),
+                    _uiState.value.loadedModelName, now, now, 0).also { chatRepository.createConversation(it) }
+                chatRepository.insertMessage(ChatMessage(conversationId = conversationId, role = "USER", content = text,
+                    timestamp = now, tokenCount = PromptTemplate.estimateTokenCount(text)))
+                val history = chatRepository.getMessages(conversationId)
+                var stats: GenerationStats? = null
+                val response: String
+                if (ruleAnswer != null) {
+                    response = ruleAnswer
+                    _uiState.update { it.copy(responseSource = "Offline rule · no model inference") }
+                } else {
+                    val budget = InferencePolicy.budget(options)
+                    val context = if (options.memoryEnabled) history.takeLast(256) else listOf(history.last())
+                    val prompt = llmEngine.preparePrompt(context, options.systemInstruction, budget.promptTokens)
+                    val key = ResponseCache.key(conversationId, modelIdentity, prompt, options, budget.outputTokens)
+                    val eligible = options.responseCacheEnabled && options.temperature == 0f
+                    val cached = if (eligible) responseCache.get(key) else null
+                    if (cached != null) {
+                        response = cached
+                        _uiState.update { it.copy(responseSource = "Cached answer · no model inference") }
+                    } else {
+                        val builder = StringBuilder()
+                        var lastUpdate = 0L
+                        llmEngine.generateStream(prompt, budget.outputTokens, options.temperature, options.topP,
+                            options.repeatPenalty, conversationId, options.kvCacheEnabled && options.memoryEnabled,
+                            options.inferenceTimeoutSeconds * 1000, options.stopRepetition).collect { token ->
+                            if (token.isComplete) stats = token.stats else builder.append(token.text)
+                            val tick = System.currentTimeMillis()
+                            if (options.streamingEnabled && tick - lastUpdate >= 50) {
+                                _uiState.update { it.copy(currentResponse = builder.toString()) }; lastUpdate = tick
                             }
                         }
-                    }
-                    // Final UI update to ensure all tokens are displayed
-                    _uiState.update {
-                        it.copy(currentResponse = responseBuilder.toString())
-                    }
-                } catch (e: Exception) {
-                    if (responseBuilder.isEmpty()) {
-                        _uiState.update { it.copy(error = "Generation failed: ${e.message}") }
-                    }
-                }
-
-                val responseText = sanitizeFullResponse(responseBuilder.toString())
-
-                // Quality check on completed response
-                if (responseText.isNotBlank()) {
-                    val qualityReport = ResponseQualityChecker.analyze(responseText, text)
-                    Log.d("QualityCheck",
-                        "Score=${qualityReport.score}, rep=${qualityReport.hasRepetition}, coherent=${qualityReport.isCoherent}")
-                    if (qualityReport.score < 0.5f) {
-                        _uiState.update { it.copy(
-                            error = "Response quality may be low: ${qualityReport.repetitionDetail ?: qualityReport.coherenceDetail ?: ""}"
-                        ) }
+                        // llama.cpp already returns decoded text. Preserve accents, emoji and code indentation.
+                        response = builder.toString()
+                        if (eligible && stats?.stopReason == 0 && response.isNotBlank()) responseCache.put(key, response)
+                        val result = stats
+                        _uiState.update { it.copy(responseSource = "Local model · ${result?.reusedTokens ?: 0} input tokens reused",
+                            error = when (result?.stopReason) {
+                                2 -> "Generation stopped"
+                                3 -> "Inference time limit reached"
+                                4 -> "Stopped repeated output"
+                                else -> null
+                            }) }
                     }
                 }
-
-                // Save assistant message
-                if (responseText.isNotBlank()) {
-                    val assistantMsg = ChatMessage(
-                        conversationId = convId,
-                        role = "ASSISTANT",
-                        content = responseText,
-                        timestamp = System.currentTimeMillis(),
-                        tokenCount = PromptTemplate.estimateTokenCount(responseText)
-                    )
-                    chatRepository.insertMessage(assistantMsg)
-
-                    // Update conversation metadata
-                    chatRepository.updateConversation(
-                        Conversation(
-                            id = convId,
-                            title = messages.value.firstOrNull { it.role == "USER" }?.content?.take(50) ?: "",
-                            modelName = _uiState.value.loadedModelName,
-                            createdAt = System.currentTimeMillis(),
-                            lastMessageAt = System.currentTimeMillis(),
-                            messageCount = messages.value.size + 1
-                        )
-                    )
+                currentCoroutineContext().ensureActive()
+                if (response.isNotBlank()) {
+                    chatRepository.insertMessage(ChatMessage(conversationId = conversationId, role = "ASSISTANT",
+                        content = response, timestamp = System.currentTimeMillis(),
+                        tokenCount = stats?.generatedTokens ?: PromptTemplate.estimateTokenCount(response)))
                 }
-
-                _uiState.update { it.copy(isGenerating = false, currentResponse = "") }
+                chatRepository.updateConversation(conversation.copy(lastMessageAt = System.currentTimeMillis(),
+                    modelName = _uiState.value.loadedModelName, messageCount = history.size + if (response.isBlank()) 0 else 1))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { _uiState.update { it.copy(error = e.message ?: "Generation failed") } }
+            finally {
+                if (_uiState.value.conversationId == conversationId)
+                    _uiState.update { it.copy(isGenerating = false, currentResponse = "") }
             }
         }
+        return true
     }
 
-    fun stopGeneration() {
-        viewModelScope.launch {
-            llmEngine.stopGeneration()
-        }
-    }
-
-    fun newConversation() {
-        generationJob?.cancel()
-        _uiState.update {
-            it.copy(
-                conversationId = UUID.randomUUID().toString(),
-                currentResponse = "",
-                isGenerating = false,
-                error = null
-            )
-        }
-    }
-
-    fun clearError() {
-        _uiState.update { it.copy(error = null) }
-    }
-
-    fun setMessageFeedback(messageId: Long, feedback: Int?) {
-        viewModelScope.launch {
-            chatRepository.updateMessageFeedback(messageId, feedback)
-        }
-    }
-
+    fun stopGeneration() = llmEngine.requestStop()
+    fun newConversation() = switchConversation(UUID.randomUUID().toString())
     fun switchConversation(conversationId: String) {
-        generationJob?.cancel()
-        _uiState.update {
-            it.copy(
-                conversationId = conversationId,
-                currentResponse = "",
-                isGenerating = false,
-                error = null
-            )
+        llmEngine.requestStop()
+        val previous = generationJob
+        previous?.cancel()
+        responseCache.clear()
+        _uiState.update { it.copy(conversationId = conversationId, currentResponse = "", responseSource = "", isGenerating = previous?.isCompleted == false, error = null) }
+        viewModelScope.launch {
+            previous?.join()
+            llmEngine.clearCache()
+            if (_uiState.value.conversationId == conversationId) _uiState.update { it.copy(isGenerating = false) }
         }
     }
-
+    fun clearError() { _uiState.update { it.copy(error = null) } }
     fun deleteConversation(conversation: Conversation) {
         viewModelScope.launch {
-            chatRepository.deleteConversation(conversation)
             if (_uiState.value.conversationId == conversation.id) {
-                newConversation()
+                llmEngine.requestStop(); generationJob?.cancelAndJoin(); newConversation()
             }
+            responseCache.clear()
+            chatRepository.deleteConversation(conversation)
         }
     }
-
     override fun onCleared() {
+        llmEngine.requestStop(); generationJob?.cancel(); responseCache.clear()
         super.onCleared()
-        generationJob?.cancel()
     }
 }

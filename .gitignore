@@ -56,3 +56,4 @@ output.json
 bin/
 gen/
 out/
+.tools/

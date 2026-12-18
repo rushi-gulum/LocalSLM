@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <external-files-path name="models" path="models/" />
     <cache-path name="exports" path="exports/" />
 </paths>

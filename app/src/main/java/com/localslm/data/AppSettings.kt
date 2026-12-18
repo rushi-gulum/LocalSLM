@@ -5,7 +5,7 @@ package com.localslm.data
  * All settings are persisted using DataStore and restored on app restart.
  */
 data class AppSettings(
-    val maxTokens: Int = 512,
+    val maxTokens: Int = 128,
     val temperature: Float = 0.7f,
     val topP: Float = 0.9f,
     val repeatPenalty: Float = 1.1f,
@@ -14,5 +14,10 @@ data class AppSettings(
     val memoryWindowSize: Int = 2048,
     val streamingEnabled: Boolean = true,
     val memoryEnabled: Boolean = true,
-    val selectedModelId: String = ""
+    val selectedModelId: String = "",
+    val rulesEnabled: Boolean = true,
+    val responseCacheEnabled: Boolean = true,
+    val kvCacheEnabled: Boolean = true,
+    val stopRepetition: Boolean = true,
+    val inferenceTimeoutSeconds: Int = 60
 )

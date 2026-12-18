@@ -5,6 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.localslm.data.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import android.net.Uri
 import java.util.UUID
 
 class ModelDownloadViewModel(
@@ -34,6 +41,29 @@ class ModelDownloadViewModel(
     val lastFailedModelId: StateFlow<String?> = _lastFailedModelId.asStateFlow()
 
     private var currentWorkId: UUID? = null
+    val deviceProfile: StateFlow<DeviceProfile?> = flow<DeviceProfile?> {
+        while (currentCoroutineContext().isActive) {
+            emit(withContext(Dispatchers.IO) { modelManager.deviceProfile() })
+            delay(5000)
+        }
+    }.catch { emit(null) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    private val _contextLength = MutableStateFlow(2048)
+    val contextLength = _contextLength.asStateFlow()
+    private val _isImporting = MutableStateFlow(false)
+    val isImporting = _isImporting.asStateFlow()
+
+    fun importModel(uri: Uri, filename: String, sha256: String) {
+        if (_isImporting.value) return
+        _isImporting.value = true
+        viewModelScope.launch {
+            try {
+                modelManager.importModel(uri, filename, sha256)
+                loadDownloadedModels()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { _error.value = e.message ?: "Model import failed" }
+            finally { _isImporting.value = false }
+        }
+    }
 
     init {
         _recommendedModels.value = modelManager.getRecommendedModels()
@@ -41,6 +71,7 @@ class ModelDownloadViewModel(
         viewModelScope.launch {
             settingsDataStore.settings.collect { settings ->
                 _selectedModelId.value = settings.selectedModelId
+                _contextLength.value = settings.contextLength
             }
         }
     }
@@ -53,6 +84,14 @@ class ModelDownloadViewModel(
 
     fun downloadPredefinedModel(modelId: String) {
         viewModelScope.launch {
+            val model = PredefinedModels.getModelById(modelId) ?: return@launch
+            try {
+                val profile = withContext(Dispatchers.IO) { modelManager.deviceProfile() }
+                val fit = DeviceCompatibility.assess(profile, model.sizeBytes, contextLength.value, model.kvBytesPerToken)
+                check(fit.addressSpaceFits) { DeviceCompatibility.loadProblem(fit, profile.availableRamBytes) ?: "Model too large" }
+                check(fit.storageFits) { "Free at least ${DeviceCompatibility.size(fit.requiredStorageBytes)} of model storage before downloading." }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { _error.value = e.message; return@launch }
             val result = modelManager.downloadPredefinedModel(modelId)
             result.onSuccess { workId ->
                 currentWorkId = workId
@@ -81,9 +120,9 @@ class ModelDownloadViewModel(
         }
     }
 
-    fun downloadCustomModel(url: String) {
+    fun downloadCustomModel(url: String, sha256: String) {
         viewModelScope.launch {
-            val result = modelManager.downloadModel(url)
+            val result = modelManager.downloadModel(url, sha256)
             result.onSuccess { workId ->
                 currentWorkId = workId
                 _currentDownloadId.value = "custom"

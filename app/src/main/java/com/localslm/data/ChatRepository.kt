@@ -6,6 +6,7 @@ class ChatRepository(
     private val messageDao: MessageDao,
     private val conversationDao: ConversationDao
 ) {
+    suspend fun getConversation(id: String): Conversation? = conversationDao.getConversation(id)
     fun getMessagesFlow(conversationId: String): Flow<List<ChatMessage>> =
         messageDao.getMessagesFlow(conversationId)
 
@@ -42,7 +43,4 @@ class ChatRepository(
         messageDao.clearConversation(conversation.id)
     }
 
-    suspend fun updateMessageFeedback(messageId: Long, feedback: Int?) {
-        messageDao.updateFeedback(messageId, feedback)
-    }
 }

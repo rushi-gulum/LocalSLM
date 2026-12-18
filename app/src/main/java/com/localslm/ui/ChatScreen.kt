@@ -1,6 +1,5 @@
 package com.localslm.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -8,13 +7,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.ThumbDown
-import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -35,6 +31,7 @@ fun ChatScreen(
     onExportChat: (ExportFormat) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val settings by viewModel.settings.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val listState = rememberLazyListState()
@@ -46,12 +43,10 @@ fun ChatScreen(
     val clipboardManager = LocalClipboardManager.current
 
     // Auto-scroll to bottom on new messages
-    LaunchedEffect(messages.size, uiState.currentResponse) {
-        if (messages.isNotEmpty() || uiState.currentResponse.isNotBlank()) {
-            listState.animateScrollToItem(
-                (messages.size + if (uiState.currentResponse.isNotBlank()) 1 else 0)
-                    .coerceAtLeast(0)
-            )
+    LaunchedEffect(messages.size, uiState.currentResponse, uiState.isGenerating) {
+        if (messages.isNotEmpty() || uiState.isGenerating) {
+            val extra = if (uiState.currentResponse.isNotBlank() || uiState.isGenerating) 1 else 0
+            listState.animateScrollToItem((messages.size + extra - 1).coerceAtLeast(0))
         }
     }
 
@@ -86,6 +81,7 @@ fun ChatScreen(
     ) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
+            modifier = Modifier.imePadding(),
             topBar = {
                 TopAppBar(
                     navigationIcon = {
@@ -95,11 +91,13 @@ fun ChatScreen(
                     },
                     title = {
                         Column {
-                            Text("LocalSLM", style = MaterialTheme.typography.titleMedium)
+                            Text("LocalSLM", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                             if (uiState.loadedModelName.isNotBlank()) {
                                 Text(
                                     uiState.loadedModelName,
                                     style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -143,12 +141,12 @@ fun ChatScreen(
                 // Model status bar
                 if (!uiState.isModelLoaded && !uiState.isLoadingModel) {
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        tonalElevation = 2.dp
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -157,9 +155,14 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f)
                             )
-                            Button(onClick = onNavigateToModels, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-                                Text("Select Model")
+                            FilledTonalButton(onClick = onNavigateToModels, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+                                Text("Models")
                             }
+                        }
+                    }
+                    if (settings.selectedModelId.isNotBlank()) {
+                        TextButton(onClick = { viewModel.loadSelectedModel() }, modifier = Modifier.align(Alignment.End).padding(end = 20.dp)) {
+                            Text("Retry selected model")
                         }
                     }
                 }
@@ -173,14 +176,19 @@ fun ChatScreen(
                     )
                 }
 
+                if (uiState.responseSource.isNotBlank()) {
+                    Text(uiState.responseSource, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.labelSmall)
+                }
                 // Messages
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                     state = listState,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (messages.isEmpty() && uiState.currentResponse.isBlank()) {
                         item {
@@ -190,25 +198,30 @@ fun ChatScreen(
                             ) {
                                 Text(
                                     if (uiState.isModelLoaded) "Send a message to start chatting"
-                                    else "Load a model to get started",
+                                    else if (settings.rulesEnabled) "Use /help for offline commands,\nor choose a model to start chatting."
+                                    else "Choose a model to start chatting.",
                                     style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    modifier = Modifier.padding(24.dp)
                                 )
                             }
                         }
                     }
 
                     items(messages, key = { it.id }) { message ->
+                      Box(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
                         MessageBubble(
                             message = message,
-                            onFeedback = { id, fb -> viewModel.setMessageFeedback(id, fb) },
                             onCopy = { text -> clipboardManager.setText(AnnotatedString(text)) }
                         )
+                      }
                     }
 
                     // Streaming response
                     if (uiState.currentResponse.isNotBlank()) {
                         item {
+                          Box(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
                             MessageBubble(
                                 message = ChatMessage(
                                     id = -1,
@@ -218,34 +231,47 @@ fun ChatScreen(
                                     timestamp = System.currentTimeMillis(),
                                     tokenCount = 0
                                 ),
-                                onFeedback = null,
-                                onCopy = null
+                                onCopy = { text -> clipboardManager.setText(AnnotatedString(text)) }
                             )
+                          }
+                        }
+                    }
+                    if (uiState.isGenerating && uiState.currentResponse.isBlank()) {
+                        item {
+                            Row(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text("Generating locally…", style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }
 
                 // Input area
-                Surface(tonalElevation = 3.dp) {
+                Surface(tonalElevation = 1.dp) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(8.dp),
-                        verticalAlignment = Alignment.Bottom
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
                         OutlinedTextField(
                             value = inputText,
                             onValueChange = { inputText = it },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).widthIn(max = 680.dp),
+                            label = { Text("Message") },
                             placeholder = { Text("Type a message...") },
                             maxLines = 4,
-                            enabled = uiState.isModelLoaded && !uiState.isLoadingModel,
+                            enabled = !uiState.isLoadingModel,
                             shape = RoundedCornerShape(24.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         if (uiState.isGenerating) {
                             FilledIconButton(
                                 onClick = { viewModel.stopGeneration() },
+                                modifier = Modifier.size(48.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(
                                     containerColor = MaterialTheme.colorScheme.error
                                 )
@@ -255,12 +281,12 @@ fun ChatScreen(
                         } else {
                             FilledIconButton(
                                 onClick = {
-                                    if (inputText.isNotBlank()) {
-                                        viewModel.sendMessage(inputText.trim())
+                                    if (inputText.isNotBlank() && viewModel.sendMessage(inputText)) {
                                         inputText = ""
                                     }
                                 },
-                                enabled = inputText.isNotBlank() && uiState.isModelLoaded && !uiState.isLoadingModel
+                                enabled = inputText.isNotBlank() && !uiState.isLoadingModel,
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(Icons.Default.Send, "Send")
                             }
@@ -367,130 +393,6 @@ private fun ConversationDrawer(
                         },
                         modifier = Modifier.padding(horizontal = 12.dp)
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MessageBubble(
-    message: ChatMessage,
-    onFeedback: ((Long, Int?) -> Unit)?,
-    onCopy: ((String) -> Unit)?
-) {
-    val isUser = message.role == "USER"
-    val codeBackground = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-    val codeForeground = MaterialTheme.colorScheme.onSurface
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 320.dp)
-                .clip(
-                    RoundedCornerShape(
-                        topStart = 16.dp,
-                        topEnd = 16.dp,
-                        bottomStart = if (isUser) 16.dp else 4.dp,
-                        bottomEnd = if (isUser) 4.dp else 16.dp
-                    )
-                )
-                .background(
-                    if (isUser) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
-                )
-                .padding(12.dp)
-        ) {
-            Column {
-                Text(
-                    if (isUser) "You" else "Assistant",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-
-                // Markdown rendering for assistant messages, plain text for user
-                if (!isUser) {
-                    Text(
-                        text = MarkdownRenderer.render(
-                            text = message.content,
-                            codeBackground = codeBackground,
-                            codeForeground = codeForeground
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Text(
-                        message.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                }
-
-                // Action buttons (copy + feedback)
-                if (message.id > 0) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Feedback buttons for assistant messages only
-                        if (!isUser && onFeedback != null) {
-                            IconButton(
-                                onClick = {
-                                    val newFeedback = if (message.feedback == 1) null else 1
-                                    onFeedback(message.id, newFeedback)
-                                },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    if (message.feedback == 1) Icons.Default.ThumbUp
-                                    else Icons.Outlined.ThumbUp,
-                                    contentDescription = "Thumbs up",
-                                    modifier = Modifier.size(14.dp),
-                                    tint = if (message.feedback == 1) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    val newFeedback = if (message.feedback == -1) null else -1
-                                    onFeedback(message.id, newFeedback)
-                                },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    if (message.feedback == -1) Icons.Default.ThumbDown
-                                    else Icons.Outlined.ThumbDown,
-                                    contentDescription = "Thumbs down",
-                                    modifier = Modifier.size(14.dp),
-                                    tint = if (message.feedback == -1) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                )
-                            }
-                        }
-
-                        // Copy button for all persisted messages
-                        if (onCopy != null) {
-                            IconButton(
-                                onClick = { onCopy(message.content) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.ContentCopy,
-                                    contentDescription = "Copy",
-                                    modifier = Modifier.size(14.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }

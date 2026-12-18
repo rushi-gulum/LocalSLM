@@ -15,8 +15,7 @@ class LocalSLMApplication : Application() {
 
     val database: ChatDatabase by lazy {
         Room.databaseBuilder(this, ChatDatabase::class.java, "localslm_db")
-            .addMigrations(ChatDatabase.MIGRATION_1_2, ChatDatabase.MIGRATION_2_3)
-            .fallbackToDestructiveMigration()
+            .addMigrations(ChatDatabase.MIGRATION_1_2, ChatDatabase.MIGRATION_2_3, ChatDatabase.MIGRATION_3_4)
             .build()
     }
 

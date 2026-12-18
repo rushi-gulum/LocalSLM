@@ -12,6 +12,14 @@ import kotlinx.coroutines.flow.map
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import android.app.ActivityManager
+import android.os.Build
+import android.os.Process
 
 /**
  * ModelManager handles model download and storage operations.
@@ -30,6 +38,18 @@ class ModelManager(
     private val workManager: WorkManager,
     private val fileManager: FileManager
 ) {
+    fun is64BitProcess(): Boolean = Process.is64Bit()
+    fun deviceProfile(): DeviceProfile {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+        return DeviceProfile(memory.totalMem, memory.availMem, fileManager.checkDiskSpace().availableBytes,
+            Process.is64Bit(), Build.SUPPORTED_ABIS.toList())
+    }
+    suspend fun importModel(uri: Uri, filename: String, sha256: String) = withContext(Dispatchers.IO) {
+        val jobContext = currentCoroutineContext()
+        val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open the selected model")
+        input.use { fileManager.importModel(it, filename, sha256) { jobContext.ensureActive() } }
+    }
     
     companion object {
         private const val GGUF_EXTENSION = ".gguf"
@@ -54,16 +74,8 @@ class ModelManager(
             return ValidationResult.Invalid("URL must use HTTPS for secure downloads")
         }
 
-        if (!url.endsWith(GGUF_EXTENSION, ignoreCase = true)) {
-            return ValidationResult.Invalid("URL must point to a .gguf file")
-        }
-
-        // Basic URL structure validation
         try {
-            val parsed = java.net.URL(url)
-            if (parsed.host.isNullOrBlank()) {
-                return ValidationResult.Invalid("URL has invalid host")
-            }
+            ModelIntegrity.filename(url)
         } catch (e: Exception) {
             return ValidationResult.Invalid("Invalid URL format: ${e.message}")
         }
@@ -79,7 +91,7 @@ class ModelManager(
      * @param url The URL of the GGUF model to download
      * @return Result containing the WorkManager UUID on success, or error on failure
      */
-    fun downloadModel(url: String): Result<UUID> {
+    fun downloadModel(url: String, sha256: String = "", expectedSize: Long = 0): Result<UUID> {
         // Validate URL first
         val validationResult = validateModelUrl(url)
         if (validationResult is ValidationResult.Invalid) {
@@ -87,12 +99,15 @@ class ModelManager(
         }
         
         // Extract model name from URL
-        val modelName = url.substringAfterLast("/")
+        if (!ModelIntegrity.validHash(sha256)) return Result.failure(IllegalArgumentException("A trusted SHA-256 checksum is required"))
+        val modelName = ModelIntegrity.filename(url)
         
         // Create work request with input data
         val inputData = Data.Builder()
             .putString("url", url)
             .putString("modelName", modelName)
+            .putString("sha256", sha256)
+            .putLong("expectedSize", expectedSize)
             .build()
         
         val downloadRequest = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
@@ -226,7 +241,8 @@ class ModelManager(
      */
     suspend fun deleteModel(modelId: String): Result<Unit> {
         val modelDir = fileManager.getModelStoragePath()
-        val modelFile = File(modelDir, "$modelId$GGUF_EXTENSION")
+        val modelFile = try { ModelIntegrity.file(modelDir, "$modelId$GGUF_EXTENSION") }
+            catch (e: IllegalArgumentException) { return Result.failure(e) }
         
         if (!modelFile.exists()) {
             return Result.failure(IllegalArgumentException("Model not found: $modelId"))
@@ -303,7 +319,7 @@ class ModelManager(
         val predefinedModel = PredefinedModels.getModelById(modelId)
             ?: return Result.failure(IllegalArgumentException("Unknown model ID: $modelId"))
         
-        return downloadModel(predefinedModel.downloadUrl)
+        return downloadModel(predefinedModel.downloadUrl, predefinedModel.sha256, predefinedModel.sizeBytes)
     }
     
     /**

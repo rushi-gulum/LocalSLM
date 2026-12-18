@@ -20,4 +20,9 @@ object PreferencesKeys {
     val STREAMING_ENABLED = booleanPreferencesKey("streaming_enabled")
     val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
     val SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
+    val RULES_ENABLED = booleanPreferencesKey("rules_enabled")
+    val RESPONSE_CACHE_ENABLED = booleanPreferencesKey("response_cache_enabled")
+    val KV_CACHE_ENABLED = booleanPreferencesKey("kv_cache_enabled")
+    val STOP_REPETITION = booleanPreferencesKey("stop_repetition")
+    val INFERENCE_TIMEOUT = intPreferencesKey("inference_timeout_seconds")
 }

@@ -14,6 +14,7 @@
 
 # Keep LLMEngine callback classes used by JNI
 -keep class com.localslm.LLMEngine$* { *; }
+-keep class com.localslm.JniBackend { *; }
 
 # Keep GenerationToken and MemoryInfo data classes
 -keep class com.localslm.GenerationToken { *; }

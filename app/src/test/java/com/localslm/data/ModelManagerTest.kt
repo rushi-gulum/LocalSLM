@@ -49,10 +49,10 @@ class ModelManagerTest {
     }
     
     @Test
-    fun validateModelUrl_validHttpGgufUrl_returnsValid() {
+    fun validateModelUrl_httpGgufUrl_isRejected() {
         val url = "http://example.com/model.gguf"
         val result = modelManager.validateModelUrl(url)
-        assertTrue(result is ValidationResult.Valid)
+        assertTrue(result is ValidationResult.Invalid)
     }
     
     @Test
@@ -80,21 +80,21 @@ class ModelManagerTest {
     fun validateModelUrl_noProtocol_returnsInvalid() {
         val result = modelManager.validateModelUrl("example.com/model.gguf")
         assertTrue(result is ValidationResult.Invalid)
-        assertEquals("URL must start with http:// or https://", (result as ValidationResult.Invalid).reason)
+        assertEquals("URL must use HTTPS for secure downloads", (result as ValidationResult.Invalid).reason)
     }
     
     @Test
     fun validateModelUrl_wrongExtension_returnsInvalid() {
         val result = modelManager.validateModelUrl("https://example.com/model.bin")
         assertTrue(result is ValidationResult.Invalid)
-        assertEquals("URL must point to a .gguf file", (result as ValidationResult.Invalid).reason)
+        assertTrue((result as ValidationResult.Invalid).reason.contains(".gguf"))
     }
     
     @Test
     fun validateModelUrl_noExtension_returnsInvalid() {
         val result = modelManager.validateModelUrl("https://example.com/model")
         assertTrue(result is ValidationResult.Invalid)
-        assertEquals("URL must point to a .gguf file", (result as ValidationResult.Invalid).reason)
+        assertTrue((result as ValidationResult.Invalid).reason.contains(".gguf"))
     }
     
     // Metadata Extraction Tests (Requirement 2.7)

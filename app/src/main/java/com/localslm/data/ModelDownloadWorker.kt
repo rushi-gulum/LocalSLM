@@ -2,8 +2,6 @@ package com.localslm.data
 
 import android.content.Context
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
@@ -12,180 +10,105 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.localslm.LocalSLMApplication
 import com.localslm.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import javax.net.ssl.HttpsURLConnection
 
-class ModelDownloadWorker(
-    context: Context,
-    params: WorkerParameters
-) : CoroutineWorker(context, params) {
-
-    companion object {
-        private const val BUFFER_SIZE = 8192
-        private const val PROGRESS_UPDATE_INTERVAL = 100 * 1024
-        private const val NOTIFICATION_ID = 1001
-        private const val MAX_RETRY_COUNT = 3
-    }
-
+/** Network access is confined to this user-requested provisioning worker. Inference never calls it. */
+class ModelDownloadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val url = inputData.getString("url") ?: return@withContext Result.failure()
-        val modelName = inputData.getString("modelName") ?: return@withContext Result.failure()
-
-        // Check network connectivity before starting
-        if (!isNetworkAvailable()) {
-            return@withContext Result.retry()
-        }
-
-        // Enforce HTTPS
-        if (!url.startsWith("https://")) {
-            return@withContext Result.failure(
-                workDataOf("error" to "Only HTTPS URLs are supported for security")
-            )
-        }
-
+        val name = inputData.getString("modelName") ?: return@withContext Result.failure()
+        val hash = inputData.getString("sha256") ?: return@withContext Result.failure()
+        val expectedSize = inputData.getLong("expectedSize", 0)
         try {
-            setForeground(createForegroundInfo("Downloading $modelName..."))
-            downloadModelFile(url, modelName)
+            require(ModelIntegrity.filename(url) == name && ModelIntegrity.validHash(hash)) { "Invalid model download manifest" }
+            setForeground(foreground("Downloading model"))
+            download(url, name, hash, expectedSize)
             Result.success()
-        } catch (e: java.net.UnknownHostException) {
-            if (runAttemptCount < MAX_RETRY_COUNT) {
-                Result.retry()
-            } else {
-                Result.failure(workDataOf("error" to "Host unreachable after $MAX_RETRY_COUNT retries"))
-            }
-        } catch (e: java.net.SocketTimeoutException) {
-            if (runAttemptCount < MAX_RETRY_COUNT) {
-                Result.retry()
-            } else {
-                Result.failure(workDataOf("error" to "Connection timed out after $MAX_RETRY_COUNT retries"))
-            }
-        } catch (e: java.io.IOException) {
-            if (runAttemptCount < MAX_RETRY_COUNT) {
-                Result.retry()
-            } else {
-                Result.failure(workDataOf("error" to "Download failed after retries: ${e.message}"))
-            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: java.io.IOException) {
+            if (runAttemptCount < 3) Result.retry()
+            else Result.failure(workDataOf("error" to "Download failed. Check connectivity and available storage."))
         } catch (e: Exception) {
-            Result.failure(workDataOf("error" to (e.message ?: "Unknown error")))
+            Result.failure(workDataOf("error" to (e.message ?: "Model verification failed")))
         }
     }
 
-    private fun isNetworkAvailable(): Boolean {
-        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-               caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    private fun foreground(text: String): ForegroundInfo {
+        val notification = NotificationCompat.Builder(applicationContext, LocalSLMApplication.DOWNLOAD_CHANNEL_ID)
+            .setContentTitle("LocalSLM").setContentText(text).setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setOngoing(true).setPriority(NotificationCompat.PRIORITY_LOW).build()
+        return if (Build.VERSION.SDK_INT >= 34) ForegroundInfo(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        else ForegroundInfo(1001, notification)
     }
 
-    private fun createForegroundInfo(progressText: String): ForegroundInfo {
-        val notification = NotificationCompat.Builder(
-            applicationContext, LocalSLMApplication.DOWNLOAD_CHANNEL_ID
-        )
-            .setContentTitle("LocalSLM")
-            .setContentText(progressText)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            ForegroundInfo(NOTIFICATION_ID, notification)
-        }
-    }
-
-    private suspend fun downloadModelFile(urlString: String, modelName: String) {
-        val fileManager = FileManager(applicationContext)
-        val modelDir = fileManager.getModelStoragePath()
-        val outputFile = File(modelDir, modelName)
-        val tempFile = File(modelDir, "$modelName.tmp")
-
-        val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
-
-        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 30000
-            readTimeout = 30000
-            instanceFollowRedirects = true
-            if (existingBytes > 0) {
-                setRequestProperty("Range", "bytes=$existingBytes-")
+    private suspend fun download(url: String, name: String, hash: String, expectedSize: Long) {
+        val files = FileManager(applicationContext)
+        val output = ModelIntegrity.file(files.getModelStoragePath(), name)
+        require(!output.exists()) { "Model already exists. Delete it before downloading again." }
+        val temp = File(output.parentFile, "$name.${hash.take(16)}.tmp")
+        val offset = temp.takeIf { it.exists() }?.length() ?: 0L
+        require(expectedSize == 0L || expectedSize in 1024..ModelIntegrity.MAX_MODEL_BYTES) { "Invalid expected model size" }
+        // Cancellation may leave a fully downloaded file awaiting verification. Finalize it offline.
+        if (offset > 0 && offset == expectedSize) {
+            val jobContext = currentCoroutineContext()
+            val validation = ModelIntegrity.validate(temp, hash) { jobContext.ensureActive() }
+            if (validation !is FileValidationResult.Valid) {
+                temp.delete()
+                error("Completed download failed checksum validation")
             }
+            files.recordVerifiedHash(name, hash)
+            check(temp.renameTo(output)) { "Cannot finalize verified model" }
+            return
         }
-
-        connection.connect()
-
-        val responseCode = connection.responseCode
-        if (responseCode != HttpURLConnection.HTTP_OK &&
-            responseCode != HttpURLConnection.HTTP_PARTIAL) {
-            throw Exception("Server returned HTTP $responseCode")
-        }
-
-        val totalBytes = if (responseCode == HttpURLConnection.HTTP_PARTIAL) {
-            val contentRange = connection.getHeaderField("Content-Range")
-            contentRange?.substringAfterLast("/")?.toLongOrNull()
-                ?: (connection.contentLengthLong + existingBytes)
-        } else {
-            if (existingBytes > 0 && responseCode == HttpURLConnection.HTTP_OK) {
-                // Server doesn't support range, restart download
-                tempFile.delete()
+        val connection = DownloadPolicy.open(url, offset)
+        try {
+            val response = connection.responseCode
+            require(response == 200 || response == 206) { "Model server returned HTTP $response" }
+            val append = response == 206
+            val total = if (append) DownloadPolicy.rangeTotal(connection.getHeaderField("Content-Range"), offset)
+                else connection.contentLengthLong
+            require(total in 1024..ModelIntegrity.MAX_MODEL_BYTES && (expectedSize == 0L || total == expectedSize)) {
+                "Missing or unexpected model size"
             }
-            connection.contentLengthLong
-        }
-
-        if (!fileManager.hasSufficientSpace(totalBytes)) {
-            throw Exception("Insufficient disk space for download")
-        }
-
-        val append = existingBytes > 0 && responseCode == HttpURLConnection.HTTP_PARTIAL
-
-        connection.inputStream.use { input ->
-            FileOutputStream(tempFile, append).use { output ->
-                val buffer = ByteArray(BUFFER_SIZE)
-                var bytesRead: Int
-                var totalBytesRead = if (append) existingBytes else 0L
-                var lastProgressUpdate = 0L
-
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
-                    totalBytesRead += bytesRead
-
-                    if (totalBytesRead - lastProgressUpdate >= PROGRESS_UPDATE_INTERVAL) {
-                        val percent = if (totalBytes > 0) (totalBytesRead * 100 / totalBytes).toInt() else 0
-                        setProgressAsync(
-                            workDataOf(
-                                "bytesDownloaded" to totalBytesRead,
-                                "totalBytes" to totalBytes
-                            )
-                        )
-                        setForeground(createForegroundInfo("Downloading $percent%"))
-                        lastProgressUpdate = totalBytesRead
+            if (!append && temp.exists()) check(temp.delete())
+            check(files.hasSufficientSpace(total - if (append) offset else 0)) { "Insufficient disk space" }
+            var received = if (append) offset else 0L
+            var lastUpdate = 0L
+            val jobContext = currentCoroutineContext()
+            connection.inputStream.use { input -> FileOutputStream(temp, append).use { out ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    jobContext.ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    received += count
+                    require(received <= total) { "Download exceeds its declared size" }
+                    out.write(buffer, 0, count)
+                    val now = System.currentTimeMillis()
+                    if (now - lastUpdate >= 1000) {
+                        setProgress(workDataOf("bytesDownloaded" to received, "totalBytes" to total))
+                        setForeground(foreground("Downloading ${(received * 100 / total)}%"))
+                        lastUpdate = now
                     }
                 }
-
-                setProgressAsync(
-                    workDataOf("bytesDownloaded" to totalBytesRead, "totalBytes" to totalBytes)
-                )
-            }
-        }
-
-        // Validate downloaded file
-        val validation = fileManager.validateModelFile(tempFile.absolutePath)
-        if (validation is FileValidationResult.Invalid) {
-            tempFile.delete()
-            throw Exception("Downloaded file is not a valid GGUF model: ${validation.reason}")
-        }
-
-        // Move temp to final
-        if (outputFile.exists()) outputFile.delete()
-        if (!tempFile.renameTo(outputFile)) {
-            throw Exception("Failed to finalize downloaded file")
-        }
+                out.fd.sync()
+            } }
+            if (received != total) throw java.io.IOException("Interrupted model download")
+            val validation = ModelIntegrity.validate(temp, hash) { jobContext.ensureActive() }
+            require(validation is FileValidationResult.Valid) { (validation as FileValidationResult.Invalid).reason }
+            jobContext.ensureActive()
+            files.recordVerifiedHash(name, hash)
+            check(temp.renameTo(output)) { "Failed to finalize verified model" }
+            setProgress(workDataOf("bytesDownloaded" to total, "totalBytes" to total))
+        } catch (e: IllegalArgumentException) {
+            temp.delete() // Never resume data that failed size, header or checksum verification.
+            throw e
+        } finally { connection.disconnect() }
     }
 }

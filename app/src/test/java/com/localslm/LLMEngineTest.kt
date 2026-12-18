@@ -1,262 +1,124 @@
 package com.localslm
 
+import com.localslm.data.ChatMessage
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
-import org.junit.Before
-import org.junit.Test
 import org.junit.Assert.*
-import org.mockito.MockitoAnnotations
+import org.junit.Test
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Unit tests for LLMEngine native layer error handling.
- * 
- * Tests cover:
- * - Invalid model path handling (Requirement 7.5, 8.5)
- * - Memory allocation failures (Requirement 8.5)
- * - Generation interruption (Requirement 7.4, 7.5)
- * 
- * Note: These tests verify error handling at the Kotlin layer.
- * Native layer behavior is tested through JNI method responses.
- */
 class LLMEngineTest {
-    
-    private lateinit var llmEngine: LLMEngine
-    
-    @Before
-    fun setup() {
-        MockitoAnnotations.openMocks(this)
-        llmEngine = LLMEngine()
-    }
-    
-    // Invalid Model Path Handling Tests (Requirements 7.5, 8.5)
-    
-    @Test
-    fun loadModel_invalidPath_returnsFailure() = runTest {
-        // Test with non-existent file path
-        val result = llmEngine.loadModel("/invalid/path/to/model.gguf")
-        
-        assertTrue("Loading invalid model path should fail", result.isFailure)
-        assertFalse("Model should not be marked as loaded", llmEngine.isModelLoaded())
-    }
-    
-    @Test
-    fun loadModel_emptyPath_returnsFailure() = runTest {
-        // Test with empty path
-        val result = llmEngine.loadModel("")
-        
-        assertTrue("Loading with empty path should fail", result.isFailure)
-        assertFalse("Model should not be marked as loaded", llmEngine.isModelLoaded())
-    }
-    
-    @Test
-    fun loadModel_nonGgufFile_returnsFailure() = runTest {
-        // Test with non-GGUF file (if it exists, it should still fail to load)
-        val result = llmEngine.loadModel("/system/build.prop")
-        
-        assertTrue("Loading non-GGUF file should fail", result.isFailure)
-        assertFalse("Model should not be marked as loaded", llmEngine.isModelLoaded())
-    }
-    
-    @Test
-    fun loadModel_alreadyLoaded_returnsFailure() = runTest {
-        // Simulate a scenario where model is already loaded
-        // Since we can't actually load a model in unit tests, we test the state check
-        
-        // First, verify initial state
-        assertFalse("Model should not be loaded initially", llmEngine.isModelLoaded())
-        
-        // Note: In a real scenario with a valid model:
-        // 1. First loadModel() would succeed
-        // 2. Second loadModel() should fail with "already loaded" error
-        // This test documents the expected behavior
-    }
-    
-    @Test
-    fun unloadModel_noModelLoaded_returnsFailure() = runTest {
-        // Test unloading when no model is loaded
-        assertFalse("Model should not be loaded initially", llmEngine.isModelLoaded())
-        
-        val result = llmEngine.unloadModel()
-        
-        assertTrue("Unloading when no model is loaded should fail", result.isFailure)
-        val exception = result.exceptionOrNull()
-        assertTrue(
-            "Should throw IllegalStateException",
-            exception is IllegalStateException
-        )
-        assertTrue(
-            "Error message should mention no model loaded",
-            exception?.message?.contains("No model is currently loaded") == true
-        )
-    }
-    
-    // Memory Allocation Failure Tests (Requirement 8.5)
-    
-    @Test
-    fun checkMemoryAvailable_modelTooLarge_returnsFalse() {
-        // Test memory check with a model that exceeds 80% of available RAM
-        val memInfo = llmEngine.getMemoryUsage()
-        val availableMB = memInfo.availableMB
-        
-        // Create a model size that exceeds 80% of available memory
-        val tooLargeModelBytes = (availableMB * 0.9 * 1024 * 1024).toLong()
-        
-        val result = llmEngine.checkMemoryAvailable(tooLargeModelBytes)
-        
-        assertFalse(
-            "Model exceeding 80% of available RAM should fail memory check",
-            result
-        )
-    }
-    
-    @Test
-    fun checkMemoryAvailable_modelWithinLimit_returnsTrue() {
-        // Test memory check with a reasonably sized model
-        val memInfo = llmEngine.getMemoryUsage()
-        val availableMB = memInfo.availableMB
-        
-        // Create a model size that is 50% of available memory (well within limit)
-        val reasonableModelBytes = (availableMB * 0.5 * 1024 * 1024).toLong()
-        
-        val result = llmEngine.checkMemoryAvailable(reasonableModelBytes)
-        
-        assertTrue(
-            "Model within 80% limit should pass memory check",
-            result
-        )
-    }
-    
-    @Test
-    fun checkMemoryAvailable_exactlyAtLimit_returnsTrue() {
-        // Test memory check at exactly 80% threshold
-        val memInfo = llmEngine.getMemoryUsage()
-        val availableMB = memInfo.availableMB
-        
-        // Create a model size that is exactly 80% of available memory
-        val limitModelBytes = (availableMB * 0.8 * 1024 * 1024).toLong()
-        
-        val result = llmEngine.checkMemoryAvailable(limitModelBytes)
-        
-        assertTrue(
-            "Model at exactly 80% limit should pass memory check",
-            result
-        )
-    }
-    
-    @Test
-    fun checkMemoryAvailable_slightlyOverLimit_returnsFalse() {
-        // Test memory check just over 80% threshold
-        val memInfo = llmEngine.getMemoryUsage()
-        val availableMB = memInfo.availableMB
-        
-        // Create a model size that is 81% of available memory
-        val overLimitModelBytes = (availableMB * 0.81 * 1024 * 1024).toLong()
-        
-        val result = llmEngine.checkMemoryAvailable(overLimitModelBytes)
-        
-        assertFalse(
-            "Model over 80% limit should fail memory check",
-            result
-        )
-    }
-    
-    @Test
-    fun getMemoryUsage_returnsValidMemoryInfo() {
-        // Test that memory usage returns valid data
-        val memInfo = llmEngine.getMemoryUsage()
-        
-        assertTrue("Used memory should be non-negative", memInfo.usedMB >= 0)
-        assertTrue("Available memory should be positive", memInfo.availableMB > 0)
-        assertTrue("Total memory should be positive", memInfo.totalMB > 0)
-        assertTrue(
-            "Used + Available should not exceed Total",
-            memInfo.usedMB + memInfo.availableMB <= memInfo.totalMB + 100 // Allow small margin
-        )
-    }
-    
-    // Generation Interruption Tests (Requirements 7.4, 7.5)
-    
-    @Test
-    fun stopGeneration_noGenerationInProgress_returnsFailure() = runTest {
-        // Test stopping generation when none is in progress
-        assertFalse("Model should not be loaded", llmEngine.isModelLoaded())
-        
-        val result = llmEngine.stopGeneration()
-        
-        assertTrue("Stopping when no generation is in progress should fail", result.isFailure)
-        val exception = result.exceptionOrNull()
-        assertTrue(
-            "Should throw IllegalStateException",
-            exception is IllegalStateException
-        )
-        assertTrue(
-            "Error message should mention no generation in progress",
-            exception?.message?.contains("No generation is in progress") == true
-        )
-    }
-    
-    @Test
-    fun generateStream_noModelLoaded_throwsException() = runTest {
-        // Test generation when no model is loaded
-        assertFalse("Model should not be loaded", llmEngine.isModelLoaded())
-        
-        try {
-            llmEngine.generateStream(
-                prompt = "Test prompt",
-                maxTokens = 100,
-                temperature = 0.7f,
-                topP = 0.9f,
-                repeatPenalty = 1.1f
-            ).collect { }
-            
-            fail("Should throw IllegalStateException when no model is loaded")
-        } catch (e: IllegalStateException) {
-            assertTrue(
-                "Error message should mention no model loaded",
-                e.message?.contains("No model is loaded") == true
-            )
+    private class Backend : EngineBackend {
+        var loads = 0; var unloads = 0; var clears = 0; var generations = 0
+        var failLoad = false; var failGenerate = false
+        val counter = AtomicLong()
+        var run: ((Long, (String) -> Unit) -> Unit)? = null
+        var scope = ""; var reuse = false; var timeout = 0
+        override fun load(path: String, contextLength: Int): Boolean { loads++; return !failLoad }
+        override fun unload(): Boolean { unloads++; return true }
+        override fun prepare(roles: Array<String>, contents: Array<String>, system: String, budget: Int) = contents.last()
+        override fun generate(prompt: String, maxTokens: Int, temperature: Float, topP: Float, penalty: Float,
+            scope: String, reuseCache: Boolean, timeoutMs: Int, stopRepetition: Boolean,
+            epoch: Long, callback: (String) -> Unit): Boolean {
+            generations++; this.scope = scope; reuse = reuseCache; timeout = timeoutMs
+            if (failGenerate) error("Backend failed")
+            if (run != null) run!!.invoke(epoch, callback)
+            else listOf("नमस्ते ", "😀", "\n    code", " Łódź").forEach(callback)
+            return true
         }
+        override fun epoch() = counter.get()
+        override fun stop() { counter.incrementAndGet() }
+        override fun clearCache() { clears++ }
+        override fun stats() = longArrayOf(20, 3, 4, 0)
+        override fun memory() = longArrayOf(1024, 4096, 5120)
     }
-    
-    @Test
-    fun loadModel_exceptionPropagation_wrapsInResult() = runTest {
-        // Test that exceptions from native layer are properly wrapped in Result
-        val result = llmEngine.loadModel("/invalid/path/model.gguf")
-        
-        assertTrue("Result should be failure", result.isFailure)
-        assertNotNull("Exception should be present", result.exceptionOrNull())
-        assertFalse("Model should not be marked as loaded", llmEngine.isModelLoaded())
+    private suspend fun withLoaded(test: suspend (LLMEngine, Backend) -> Unit) {
+        val file = File.createTempFile("localslm", ".gguf")
+        try {
+            val backend = Backend(); val engine = LLMEngine(backend)
+            assertTrue(engine.loadModel(file.path).isSuccess)
+            test(engine, backend)
+        } finally { file.delete() }
     }
-    
-    @Test
-    fun isModelLoaded_initialState_returnsFalse() {
-        // Test initial state of model loaded flag
-        assertFalse(
-            "Model should not be loaded on initialization",
-            llmEngine.isModelLoaded()
-        )
+    @Test fun invalidPathsNeverReachNativeBackend() = runTest {
+        val backend = Backend(); val engine = LLMEngine(backend)
+        assertTrue(engine.loadModel("").isFailure)
+        assertTrue(engine.loadModel("/missing/model.gguf").isFailure)
+        assertEquals(0, backend.loads)
     }
-    
-    // Edge Case Tests
-    
-    @Test
-    fun checkMemoryAvailable_zeroSizeModel_returnsTrue() {
-        // Test with zero-sized model (edge case)
-        val result = llmEngine.checkMemoryAvailable(0L)
-        
-        assertTrue(
-            "Zero-sized model should pass memory check",
-            result
-        )
+    @Test fun nativeLoadFailureDoesNotMarkModelLoaded() = runTest {
+        val file = File.createTempFile("localslm", ".gguf")
+        try {
+            val backend = Backend().apply { failLoad = true }; val engine = LLMEngine(backend)
+            assertTrue(engine.loadModel(file.path).isFailure)
+            assertFalse(engine.isModelLoaded())
+        } finally { file.delete() }
     }
-    
-    @Test
-    fun checkMemoryAvailable_negativeSize_returnsTrue() {
-        // Test with negative size (invalid input, but should not crash)
-        val result = llmEngine.checkMemoryAvailable(-1000L)
-        
-        assertTrue(
-            "Negative size should pass memory check (treated as zero)",
-            result
-        )
+    @Test fun duplicateLoadPreservesExistingModel() = runTest { withLoaded { engine, backend ->
+        assertTrue(engine.loadModel("missing.gguf").isFailure)
+        assertTrue(engine.isModelLoaded()); assertEquals(1, backend.loads)
+    } }
+    @Test fun unloadedGenerationFailsBeforeCallingBackend() = runTest {
+        val backend = Backend(); val engine = LLMEngine(backend)
+        try { engine.generateStream("hello", 8, 0f, 1f, 1f).toList(); fail("Expected failure") }
+        catch (_: IllegalStateException) { }
+        assertEquals(0, backend.generations)
     }
+    @Test fun streamPreservesUnicodeWhitespaceAndReportsRealStats() = runTest { withLoaded { engine, backend ->
+        val output = engine.generateStream("hello", 8, 0f, 1f, 1f, "conversation-A", true, 5000).toList()
+        assertEquals("नमस्ते 😀\n    code Łódź", output.filterNot { it.isComplete }.joinToString("") { it.text })
+        assertEquals(20, output.last().stats!!.reusedTokens)
+        assertEquals("conversation-A", backend.scope); assertTrue(backend.reuse); assertEquals(5000, backend.timeout)
+        assertFalse(engine.isGenerating())
+    } }
+    @Test fun failureResetsGenerationAndAllowsRetry() = runTest { withLoaded { engine, backend ->
+        backend.failGenerate = true
+        try { engine.generateStream("a", 8, 0f, 1f, 1f).toList(); fail("Expected failure") } catch (_: IllegalStateException) { }
+        assertFalse(engine.isGenerating())
+        backend.failGenerate = false
+        assertTrue(engine.generateStream("a", 8, 0f, 1f, 1f).toList().last().isComplete)
+    } }
+    @Test fun backpressureDoesNotDropFastTokens() = runTest { withLoaded { engine, backend ->
+        backend.run = { _, callback -> repeat(1000) { callback("x") } }
+        val output = engine.generateStream("a", 1000, 0f, 1f, 1f).toList()
+        assertEquals(1000, output.count { !it.isComplete })
+    } }
+    @Test fun cancellationStopsProducerAndAllowsAnotherRequest() = runBlocking { withLoaded { engine, backend ->
+        val started = CountDownLatch(1)
+        backend.run = { epoch, _ ->
+            started.countDown()
+            while (backend.counter.get() == epoch) Thread.sleep(1)
+        }
+        val request = launch { engine.generateStream("a", 8, 0f, 1f, 1f).toList() }
+        withContext(Dispatchers.IO) { assertTrue(started.await(5, TimeUnit.SECONDS)) }
+        withTimeout(5000) { request.cancelAndJoin() }
+        assertFalse(engine.isGenerating())
+        backend.run = null
+        assertTrue(engine.generateStream("b", 8, 0f, 1f, 1f).toList().last().isComplete)
+    } }
+    @Test fun unloadingStopsActiveInferenceBeforeReleasingModel() = runBlocking { withLoaded { engine, backend ->
+        val started = CountDownLatch(1)
+        backend.run = { epoch, _ -> started.countDown(); while (backend.counter.get() == epoch) Thread.sleep(1) }
+        val request = launch { engine.generateStream("a", 8, 0f, 1f, 1f).toList() }
+        withContext(Dispatchers.IO) { assertTrue(started.await(5, TimeUnit.SECONDS)) }
+        withTimeout(5000) { assertTrue(engine.unloadModel().isSuccess); request.join() }
+        assertFalse(engine.isModelLoaded()); assertEquals(1, backend.unloads)
+    } }
+    @Test fun memoryAdmissionIncludesRuntimeHeadroomAndRejectsInvalidSizes() {
+        val engine = LLMEngine(Backend())
+        assertFalse(engine.checkMemoryAvailable(0)); assertFalse(engine.checkMemoryAvailable(-1))
+        assertTrue(engine.checkMemoryAvailable(1024L * 1024 * 1024))
+        assertFalse(engine.checkMemoryAvailable(3500L * 1024 * 1024))
+        assertFalse(engine.checkMemoryAvailable(2048L * 1024 * 1024, is64BitProcess = false))
+        assertTrue(engine.checkMemoryAvailable(2048L * 1024 * 1024, is64BitProcess = true))
+    }
+    @Test fun promptPreparationAndCacheClearingUseInjectedBackend() = runTest { withLoaded { engine, backend ->
+        val message = ChatMessage(conversationId = "c", role = "USER", content = "😀", timestamp = 0, tokenCount = 1)
+        assertEquals("😀", engine.preparePrompt(listOf(message), "", 64))
+        engine.clearCache(); assertEquals(1, backend.clears)
+    } }
 }

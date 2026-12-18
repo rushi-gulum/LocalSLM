@@ -13,8 +13,8 @@ android {
         applicationId = "com.localslm"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -22,7 +22,10 @@ android {
         }
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            val supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            val testAbi = providers.gradleProperty("testAbi").orNull
+            require(testAbi == null || testAbi in supportedAbis) { "Unsupported test ABI" }
+            abiFilters += if (testAbi == null) supportedAbis else listOf(testAbi)
         }
 
         externalNativeBuild {
@@ -30,8 +33,22 @@ android {
                 cppFlags += "-std=c++17"
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DANDROID_PLATFORM=android-29"
                 )
+            }
+        }
+    }
+
+    signingConfigs {
+        val keyPath = providers.environmentVariable("LOCALSLM_KEYSTORE").orNull
+        val keyPassword = providers.environmentVariable("LOCALSLM_KEY_PASSWORD").orNull
+        if (keyPath != null && keyPassword != null) {
+            create("distribution") {
+                storeFile = file(keyPath)
+                storePassword = keyPassword
+                keyAlias = "localslm"
+                this.keyPassword = keyPassword
             }
         }
     }
@@ -47,6 +64,18 @@ android {
         }
         debug {
             isMinifyEnabled = false
+        }
+        create("preview") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            matchingFallbacks += listOf("debug")
+        }
+        create("universal") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".offline"
+            signingConfig = signingConfigs.findByName("distribution")
+            matchingFallbacks += listOf("release")
         }
     }
 
@@ -68,6 +97,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {
@@ -123,8 +153,8 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.7.0")
     testImplementation("org.mockito:mockito-inline:5.2.0")
     testImplementation("org.jetbrains.kotlin:kotlin-test:1.9.20")
-    androidTestImplementation("androidx.test.ext:junit:1.1.5")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")

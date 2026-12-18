@@ -1,108 +1,13 @@
-# Model Download Guide
+# Model provisioning
 
-## Predefined Models
+LocalSLM can be set up completely offline. Open **Models**, enter a safe GGUF filename and its publisher's SHA-256 checksum, then choose the local file. The app verifies it before installation and rechecks it before loading. Keep the checksum from a trusted independent source. Use a compatible instruction-tuned model with supported chat metadata.
 
-The LocalSLM app now includes 4 recommended models optimized for mobile devices with Q4 quantization:
+Alternatively, press Download on a catalog model. Network access is used only for this explicit action. Catalog revisions, sizes and SHA-256 hashes are pinned in `PredefinedModels.kt`; HTTPS is required on every redirect. Interrupted downloads resume only from matching byte ranges and must pass full verification before installation.
 
-### 1. Qwen3-4B-Thinking
-- **Model Size**: 4B parameters
-- **RAM Used (Q4)**: ~2.8 GB
-- **Primary Strength**: Best all-around logic & math
-- **Download Size**: ~2.1 GB
-- **URL**: https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+The catalog contains Qwen2.5-3B-Instruct, Phi-3.5-Mini, DeepSeek-R1-Distill-Qwen-1.5B and Llama-3.2-3B-Instruct. The first two names correct earlier labels that referred to different models. Approximate file sizes are 2.1, 2.4, 1.1 and 2.0 GB respectively; runtime memory is larger and depends on context and model architecture.
 
-### 2. Phi-4-Mini
-- **Model Size**: 3.8B parameters
-- **RAM Used (Q4)**: ~2.5 GB
-- **Primary Strength**: Scientific accuracy & coding
-- **Download Size**: ~2.3 GB
-- **URL**: https://huggingface.co/microsoft/Phi-3.5-mini-instruct-gguf/resolve/main/Phi-3.5-mini-instruct-q4.gguf
+Select a verified model after importing/downloading. Switching selections or changing context capacity reloads the engine automatically. Once provisioned, chat, rules and caches work in airplane mode. For an independent question, disabling Chat Memory reduces input processing. Settings exposes output limits, Memory Window, deadlines, repetition stopping and cache controls.
 
-### 3. DeepSeek-R1-1.5B
-- **Model Size**: 1.5B parameters
-- **RAM Used (Q4)**: ~1.2 GB
-- **Primary Strength**: Deep "Reasoning" / Logic puzzles
-- **Download Size**: ~1.0 GB
-- **URL**: https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf
+Existing catalog downloads are checked against their pinned hashes. Existing custom files without a trust receipt need to be reimported with a trusted checksum. SHA-256 identifies a file; it does not make an untrusted publisher safe.
 
-### 4. Llama 3.2-3B
-- **Model Size**: 3B parameters
-- **RAM Used (Q4)**: ~2.1 GB
-- **Primary Strength**: Natural, chatty personality
-- **Download Size**: ~1.9 GB
-- **URL**: https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
-
-## How to Use
-
-### One-Click Download
-
-1. Open the LocalSLM app
-2. Navigate to the "Download Models" screen
-3. Browse the "Recommended Models" section
-4. Click the "Download" button on any model card
-5. Monitor the download progress with the progress bar
-6. Once downloaded, the model will appear in the "Downloaded Models" section
-
-### Features
-
-- **Progress Tracking**: Real-time download progress with percentage and MB downloaded
-- **Resume Support**: Downloads can be resumed if interrupted
-- **Disk Space Check**: Automatically verifies sufficient storage before downloading
-- **Model Management**: View, select, and delete downloaded models
-- **Validation**: GGUF file format validation to detect corrupted downloads
-
-### Storage Location
-
-Models are stored in:
-```
-/Android/data/com.localslm/models/
-```
-
-### Implementation Details
-
-The model download system uses:
-- **WorkManager**: For reliable background downloads
-- **Jetpack Compose**: For modern UI with Material 3 design
-- **Room Database**: For conversation persistence
-- **DataStore**: For settings persistence
-- **llama.cpp**: For native model inference via JNI
-
-### Code Structure
-
-```
-app/src/main/java/com/localslm/
-├── data/
-│   ├── PredefinedModels.kt          # Model definitions and URLs
-│   ├── ModelManager.kt               # Download and management logic
-│   ├── ModelDownloadWorker.kt        # Background download worker
-│   └── FileManager.kt                # File validation and storage
-└── ui/
-    ├── ModelDownloadScreen.kt        # UI for model downloads
-    └── ModelDownloadViewModel.kt     # ViewModel for download screen
-```
-
-## Adding Custom Models
-
-To add more predefined models, edit `PredefinedModels.kt`:
-
-```kotlin
-PredefinedModel(
-    id = "your-model-id",
-    name = "Your Model Name",
-    description = "Brief description",
-    modelSize = "XB",
-    ramUsedQ4 = "~X.X GB",
-    primaryStrength = "What it's good at",
-    downloadUrl = "https://huggingface.co/path/to/model.gguf",
-    quantization = "Q4_K_M",
-    estimatedSizeMB = 1000
-)
-```
-
-## Requirements
-
-- Android 10+ (API level 29)
-- ARM64-v8a architecture
-- Minimum 4GB RAM recommended
-- Sufficient storage space for models
-- Internet connection for downloads
+See [OFFLINE_INFERENCE.md](OFFLINE_INFERENCE.md) for implementation details and tests.

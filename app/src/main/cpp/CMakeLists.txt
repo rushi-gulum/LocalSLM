@@ -9,12 +9,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-# ARM optimizations: ARMv8.2-A with dot product extension
-# dotprod gives major speedup for quantized matrix multiply (Q4_K_M).
-# NOTE: +fp16 removed — causes NaN/Inf assertion in ggml_vec_dot_f16
-# on MediaTek Dimensity (Cortex-A55/A76) due to hardware FP16 edge cases.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a+dotprod")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8.2-a+dotprod")
+# Baseline ARM64 instructions avoid requiring dot-product support on every phone.
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8-a")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8-a")
+endif()
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv7-a -mfpu=neon")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv7-a -mfpu=neon")
+    # This optional SGEMM path assumes FP16 intrinsics unavailable on baseline ARMv7.
+    set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+else()
+    set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+endif()
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+# Do not assume desktop x86 extensions exist on an Android phone or emulator.
+foreach(feature SSE42 AVX AVX2 AVX512 AVX512_VBMI AVX512_VNNI FMA F16C BMI2)
+    set(GGML_${feature} OFF CACHE BOOL "" FORCE)
+endforeach()
 
 # Per-build-type flags (Gradle sets CMAKE_BUILD_TYPE per variant)
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG")
@@ -39,7 +52,11 @@ set(GGML_BLAS    OFF CACHE BOOL "" FORCE)
 
 # Enable CPU backend with ARM NEON
 set(GGML_CPU     ON  CACHE BOOL "" FORCE)
-set(GGML_CPU_AARCH64 ON CACHE BOOL "" FORCE)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(GGML_CPU_AARCH64 ON CACHE BOOL "" FORCE)
+else()
+    set(GGML_CPU_AARCH64 OFF CACHE BOOL "" FORCE)
+endif()
 
 # Flash attention disabled — causes slowdown on ARM Cortex-A55/A76 CPUs
 set(GGML_FLASH_ATTN OFF CACHE BOOL "" FORCE)

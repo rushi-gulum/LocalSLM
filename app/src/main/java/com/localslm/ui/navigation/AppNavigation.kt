@@ -103,7 +103,7 @@ fun AppNavigation(navController: NavHostController) {
                     @Suppress("UNCHECKED_CAST")
                     override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
                         return SettingsViewModel(
-                            settingsDataStore = app.settingsDataStore
+                            store = app.settingsDataStore
                         ) as T
                     }
                 }

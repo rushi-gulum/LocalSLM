@@ -10,6 +10,5 @@ data class ChatMessage(
     val role: String, // "USER", "ASSISTANT", "SYSTEM"
     val content: String,
     val timestamp: Long,
-    val tokenCount: Int,
-    val feedback: Int? = null // null=none, 1=thumbsUp, -1=thumbsDown
+    val tokenCount: Int
 )
